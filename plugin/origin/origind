@@ -3,14 +3,23 @@
 # paste-file mod on a remote host. It needs no administrator rights and no
 # system setting.
 #
+#   origind connect <host> <return port> [port]
+#                            starts the server and the clipboard agent if
+#                            they do not run, and opens the return port on
+#                            the SSH host
+#   origind disconnect <host>
+#                            closes the return port on the SSH host
 #   origind start [port]     starts the server and the clipboard agent if
 #                            they do not run (default port 47823)
-#   origind restart [port]   stops the two, then starts them
-#   origind stop             stops the two
-#   origind status           tells if the two run
+#   origind restart [port]   stops all, then starts the server, the agent and
+#                            the return ports that are in use
+#   origind stop             stops the server and the agent, and closes each
+#                            return port
+#   origind status           tells if the server and the agent run, and shows
+#                            each return port
 #
 # setup.sh copies this program and serve.sh to ~/.claude-paste-file/bin, and
-# each SSH connection to a remote host starts it from there.
+# each SSH connection to a remote host runs "origind connect" from there.
 #
 # The server listens on 127.0.0.1 only. It accepts the keys in
 # ~/.claude-paste-file/authorized_keys only, and each connection can run
@@ -20,26 +29,158 @@
 # A connection of the server cannot read the macOS clipboard. The clipboard
 # agent can, because it starts from your terminal. serve.sh asks the agent
 # for the clipboard through the pipe ~/.claude-paste-file/clip.req.
+#
+# The return port is a port on the remote host that leads to the server. One
+# SSH connection of its own holds it, and that connection does nothing else.
+# Thus the SSH connections that you open and close do not change the port. A
+# watcher opens that connection again if it stops, and closes it when no SSH
+# connection to the host is open.
+#
+# The folder of a return port is ~/.claude-paste-file/tunnels/<host>:
+#   args        the SSH host, the return port and the port of the server
+#   clients/    one file for each SSH connection that uses the return port:
+#               the name is the process id, the content is the start time
+#   sock        the control socket of the connection that holds the port
+#   status      "open", or "closed: " and the cause
+#   watch.pid   the process id of the watcher
 set -u
 
 here=$(cd "$(dirname "$0")" && pwd)
 dir=${CLAUDE_PASTE_FILE_HOME:-$HOME/.claude-paste-file}
+tunnels=$dir/tunnels
+# The watcher examines a return port each time this number of seconds passes.
+poll=${CLAUDE_PASTE_FILE_POLL:-5}
 
 # True when the process in the pid file '$1' runs and its command has the
 # text '$2'. The text check is necessary because a pid can go to a new process.
 alive() {
   local pid
-  [ -f "$1" ] || return 1
-  pid=$(cat "$1")
+  pid=$(cat "$1" 2>/dev/null)
+  [ -n "$pid" ] || return 1
   kill -0 "$pid" 2>/dev/null || return 1
   ps -p "$pid" -o command= 2>/dev/null | grep -q -- "$2"
 }
 
-stop_all() {
+stop_server() {
   alive "$dir/sshd.pid" sshd && kill "$(cat "$dir/sshd.pid")"
-  alive "$dir/agent.pid" origind && kill "$(cat "$dir/agent.pid")"
+  alive "$dir/agent.pid" "origind agent" && kill "$(cat "$dir/agent.pid")"
   rm -f "$dir/agent.pid"
   return 0
+}
+
+# Prints the name of the folder of the return port on the host '$1'.
+tunnel_name() {
+  printf '%s' "$1" | LC_ALL=C tr -c 'A-Za-z0-9._@-' '_'
+}
+
+# Prints the start time of the process '$1', or nothing if it does not run.
+start_time() {
+  LC_ALL=C ps -o lstart= -p "$1" 2>/dev/null
+}
+
+# Prints the process id of the SSH connection that ran this program through
+# LocalCommand. If there is none, prints the process id of the parent, for
+# example your shell when you run "origind connect" yourself.
+client_pid() {
+  local pid=$PPID
+  for _ in 1 2 3; do
+    case $(ps -o comm= -p "$pid" 2>/dev/null) in
+      ssh | */ssh) echo "$pid"; return 0 ;;
+    esac
+    pid=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')
+    case $pid in
+      '' | 0 | 1 | *[!0-9]*) break ;;
+    esac
+  done
+  echo "$PPID"
+}
+
+# True when an SSH connection to the host '$2' uses the return port in the
+# folder '$1'. Removes the file of each connection that stopped.
+in_use() {
+  local file found=1
+  for file in "$1/clients"/*; do
+    [ -f "$file" ] || continue
+    if [ "$(start_time "${file##*/}")" = "$(cat "$file")" ]; then found=0; else rm -f "$file"; fi
+  done
+  [ $found -eq 0 ] && return 0
+  # A connection can continue in a control master (ControlPersist) after the
+  # process that started it stopped.
+  ssh -O check "$2" >/dev/null 2>&1
+}
+
+# True when the return port of the folder '$1' is open: the remote host made
+# the port, and the connection that holds it runs.
+tunnel_up() {
+  [ "$(cat "$1/status" 2>/dev/null)" = open ] && ssh -F /dev/null -S "$1/sock" -O check x >/dev/null 2>&1
+}
+
+close_tunnel() {
+  ssh -F /dev/null -S "$1/sock" -O exit x >/dev/null 2>&1
+  rm -f "$1/sock"
+}
+
+# Prints the last line of the SSH messages in the folder '$1'.
+last_error() {
+  grep -v '^Warning: Permanently added' "$1/error" 2>/dev/null | tail -1
+}
+
+# Opens the return port '$3' on the host '$2', to the port '$4' of the
+# server. The connection gets no question (BatchMode), and it does not open
+# the forwards or run the LocalCommand of ~/.ssh/config. The remote host
+# then makes the return port. That request fails if the port is in use.
+open_tunnel() {
+  local t=$1 host=$2 rport=$3 lport=$4 cause
+  # A connection or a socket file can stay from a watcher that stopped. With
+  # a socket file that stayed, SSH connects without a control socket.
+  close_tunnel "$t"
+  if ! ssh -f -N -T -M -S "$t/sock" \
+    -o BatchMode=yes -o ConnectTimeout=10 -o ControlPersist=no \
+    -o ClearAllForwardings=yes -o PermitLocalCommand=no \
+    -o ForwardAgent=no -o ForwardX11=no \
+    -o ServerAliveInterval=15 -o ServerAliveCountMax=2 \
+    "$host" </dev/null >/dev/null 2>"$t/error"; then
+    cause="SSH did not connect to $host. $(last_error "$t")"
+  elif ! ssh -F /dev/null -S "$t/sock" -O forward -R "127.0.0.1:$rport:127.0.0.1:$lport" x >/dev/null 2>"$t/error"; then
+    close_tunnel "$t"
+    cause="$host did not open port $rport. A different SSH connection can hold the port."
+  else
+    echo open > "$t/status"
+    return 0
+  fi
+  echo "closed: $cause" > "$t/status"
+  return 1
+}
+
+# Stops the watcher of the folder '$1' and closes its return port.
+stop_tunnel() {
+  local pid n=0
+  # The watcher can stop and remove its file at any moment.
+  pid=$(cat "$1/watch.pid" 2>/dev/null)
+  if [ -n "$pid" ] && alive "$1/watch.pid" "origind watch"; then
+    # The watcher can have an SSH connection that is not complete.
+    pkill -P "$pid" 2>/dev/null
+    kill "$pid" 2>/dev/null
+    while kill -0 "$pid" 2>/dev/null && [ $n -lt 20 ]; do sleep 0.1; n=$((n + 1)); done
+  fi
+  close_tunnel "$1"
+  rm -f "$1/watch.pid" "$1/status" "$1/error"
+}
+
+# Starts the watcher of the return port with the folder name '$1'.
+start_watch() {
+  CLAUDE_PASTE_FILE_HOME=$dir nohup "$here/origind" watch "$1" </dev/null >/dev/null 2>&1 &
+}
+
+# True when the file '$1' has the process id of this process.
+mine() {
+  [ "$(cat "$1" 2>/dev/null)" = "$$" ]
+}
+
+# Writes the process id of this process to the file '$1'. Fails if the file
+# exists.
+take() {
+  (set -C; echo $$ > "$1") 2>/dev/null
 }
 
 start_all() {
@@ -48,7 +189,7 @@ start_all() {
   # The folders that a remote host can read files from. Edit this file to
   # add or remove a folder. Each line is a real path.
   [ -f "$dir/allowed_dirs" ] || printf '%s\n' "$HOME/Desktop" "$HOME/Downloads" "$HOME/Documents" "$HOME/Pictures" /private/var/folders /private/tmp > "$dir/allowed_dirs"
-  if ! alive "$dir/agent.pid" origind; then
+  if ! alive "$dir/agent.pid" "origind agent"; then
     CLAUDE_PASTE_FILE_HOME=$dir nohup "$here/origind" agent >/dev/null 2>&1 &
   fi
   alive "$dir/sshd.pid" sshd && return 0
@@ -79,10 +220,82 @@ case ${1:-status} in
   start)
     start_all "${2:-47823}"
     ;;
+  connect)
+    host=${2:-}
+    rport=${3:-}
+    lport=${4:-47823}
+    case $host in
+      '' | -*) echo "Usage: origind connect <host> <return port> [port]" >&2; exit 2 ;;
+    esac
+    case $rport in
+      '' | *[!0-9]*) echo "Usage: origind connect <host> <return port> [port]" >&2; exit 2 ;;
+    esac
+    case $lport in
+      '' | *[!0-9]*) echo "Usage: origind connect <host> <return port> [port]" >&2; exit 2 ;;
+    esac
+    start_all "$lport"
+    name=$(tunnel_name "$host")
+    t=$tunnels/$name
+    mkdir -p "$t/clients" || exit 1
+    args=$(printf '%s\n' "$host" "$rport" "$lport")
+    if [ "$(cat "$t/args" 2>/dev/null)" != "$args" ]; then
+      stop_tunnel "$t"
+      printf '%s\n' "$args" > "$t/args"
+    fi
+    client=$(client_pid)
+    start_time "$client" > "$t/clients/$client"
+    alive "$t/watch.pid" "origind watch" || start_watch "$name"
+    ;;
+  disconnect)
+    host=${2:-}
+    case $host in
+      '' | -*) echo "Usage: origind disconnect <host>" >&2; exit 2 ;;
+    esac
+    t=$tunnels/$(tunnel_name "$host")
+    if [ -d "$t" ]; then
+      stop_tunnel "$t"
+      rm -rf "$t"
+    fi
+    ;;
+  watch)
+    t=$tunnels/${2:-}
+    { read -r host && read -r rport && read -r lport; } 2>/dev/null < "$t/args" || exit 1
+    # Only one watcher for each return port.
+    if ! take "$t/watch.pid"; then
+      alive "$t/watch.pid" "origind watch" && exit 0
+      echo $$ > "$t/watch.pid"
+    fi
+    while :; do
+      delay=$poll
+      while mine "$t/watch.pid" && in_use "$t" "$host"; do
+        if tunnel_up "$t" || open_tunnel "$t" "$host" "$rport" "$lport"; then
+          delay=$poll
+        elif [ "$delay" -lt 60 ]; then
+          delay=$((delay * 2))
+        fi
+        sleep "$delay"
+      done
+      mine "$t/watch.pid" || exit 0
+      # A connection that starts at this moment finds no watcher and starts
+      # one. If a connection started before this moment, continue.
+      rm -f "$t/watch.pid"
+      in_use "$t" "$host" || break
+      take "$t/watch.pid" || exit 0
+    done
+    close_tunnel "$t"
+    rm -f "$t/status" "$t/error"
+    ;;
   restart)
-    stop_all
+    stop_server
+    for t in "$tunnels"/*; do
+      if [ -f "$t/args" ]; then stop_tunnel "$t"; fi
+    done
     sleep 0.5
     start_all "${2:-47823}"
+    # A watcher stops immediately if no SSH connection uses its return port.
+    for t in "$tunnels"/*; do
+      if [ -f "$t/args" ]; then start_watch "${t##*/}"; fi
+    done
     ;;
   agent)
     request=$dir/clip.req
@@ -134,16 +347,25 @@ APPLESCRIPT
     done
     ;;
   stop)
-    stop_all
+    stop_server
+    for t in "$tunnels"/*; do
+      if [ -d "$t" ]; then stop_tunnel "$t"; fi
+    done
+    rm -rf "$tunnels"
     ;;
   status)
     code=0
     if alive "$dir/sshd.pid" sshd; then echo "server: runs"; else echo "server: does not run"; code=1; fi
-    if alive "$dir/agent.pid" origind; then echo "clipboard agent: runs"; else echo "clipboard agent: does not run"; code=1; fi
+    if alive "$dir/agent.pid" "origind agent"; then echo "clipboard agent: runs"; else echo "clipboard agent: does not run"; code=1; fi
+    for t in "$tunnels"/*; do
+      alive "$t/watch.pid" "origind watch" || continue
+      { read -r host && read -r rport; } 2>/dev/null < "$t/args" || continue
+      echo "return port $rport on $host: $(cat "$t/status" 2>/dev/null || echo "closed: the first connection is not complete")"
+    done
     exit $code
     ;;
   *)
-    echo "Usage: origind start [port] | restart [port] | stop | status" >&2
+    echo "Usage: origind connect <host> <return port> [port] | disconnect <host> | start [port] | restart [port] | stop | status" >&2
     exit 2
     ;;
 esac

@@ -5,8 +5,8 @@
 #   origin/uninstall.sh <ssh host>   removes the setup of one remote host:
 #                                    the mod, the key, the "paste-origin" host
 #                                    and the permission rule on the remote
-#                                    host, and the block and the key of that
-#                                    host on this computer
+#                                    host, and the return port, the block and
+#                                    the key of that host on this computer
 #   origin/uninstall.sh --local      stops the origin server and removes
 #                                    ~/.claude-paste-file and each block from
 #                                    ~/.ssh/config on this computer. Do this
@@ -75,6 +75,7 @@ fi
 REMOTE
 
 echo "2. This computer"
+if [ -x "$dir/bin/origind" ]; then "$dir/bin/origind" disconnect "$host" || true; fi
 if [ -f "$HOME/.ssh/config" ]; then
   "$here/ssh-block.sh" "$HOME/.ssh/config" "# claude-paste-file: $pattern" </dev/null
 fi
