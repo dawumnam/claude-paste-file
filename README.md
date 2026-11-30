@@ -20,6 +20,7 @@ Copy one or more files in Finder, or take a screenshot to the clipboard. Then ru
 - Claude Code v2.1.287 or later, on macOS or Linux. A mod is a plugin with JavaScript hooks, and the mods API is early access, so an update of Claude Code can change it.
 - macOS on the computer that has your terminal, because the mod reads the macOS clipboard.
 - For `plugin/allow-read.sh`: `python3`.
+- For a remote host: an SSH connection that asks no question, that is, a key without a passphrase or a key in `ssh-agent`.
 
 ## Install
 
@@ -51,6 +52,8 @@ ssh <host>  ------------------------------> sshd
 origin server on 127.0.0.1  <-- return port --  paste-file mod: ssh paste-origin
 ```
 
+The return port is a port on the remote host that leads to the origin server. One SSH connection of its own holds the port, and that connection does nothing else. Each SSH connection that you open to the host makes sure that the return port is open. The port closes a few seconds after the last of your connections to the host closes. Thus it makes no difference how many connections you have, which one started first, or which one you close.
+
 Clone this repository on the origin, then run the setup one time for each remote host:
 
 ```bash
@@ -64,18 +67,18 @@ The setup needs no administrator rights, and you can run it again at any time. I
 | Where | What |
 | :- | :- |
 | Origin, `~/.claude-paste-file/` | The origin programs, the key of the origin server, the accepted keys and the list of allowed folders |
-| Origin, `~/.ssh/config` | One block for the host, with a `RemoteForward` for the return port and a `LocalCommand` that starts the origin server |
+| Origin, `~/.ssh/config` | One block for the host, with a `LocalCommand` that starts the origin server and opens the return port |
 | Remote host, `~/.ssh/` | The key `claude_paste_file_ed25519` and the host `paste-origin` in `config` |
 | Remote host, `~/claude-paste-file/` | The mod, installed for your user |
 | Remote host, `~/.claude/settings.json` | The `Read` rule for the paste folder |
 
-For a new host, the return port is 47000 plus the last three digits of your user id on the remote host, so two accounts on one machine get different ports. A host that has a setup keeps its port when you run the setup again, because the SSH connections that are open use that port. To set a different port, use the variable `CLAUDE_PASTE_FILE_REMOTE_PORT`, and then open new SSH connections.
+For a new host, the return port is 47000 plus the last three digits of your user id on the remote host, so two accounts on one machine get different ports. A host that has a setup keeps its port when you run the setup again. To set a different port, use the variable `CLAUDE_PASTE_FILE_REMOTE_PORT`.
 
 ## Security
 
 - The origin server listens on `127.0.0.1` only and accepts the keys in `~/.claude-paste-file/authorized_keys` only. It is not the system SSH server, and it does not change Remote Login.
 - A key cannot open a shell. It can read the files in the folders of `~/.claude-paste-file/allowed_dirs`, the paths of the files on the clipboard, and the clipboard image.
-- This means that a person or a program that controls your account on the remote host can read those folders and the clipboard while your SSH connection is open. Claude Code on the remote host is such a program.
+- This means that a person or a program that controls your account on the remote host can read those folders and the clipboard while the return port is open, that is, while you have an SSH connection to the host. Claude Code on the remote host is such a program. `~/.claude-paste-file/bin/origind stop` closes each return port immediately.
 - The default list is Desktop, Downloads, Documents, Pictures and the temporary folders. Edit `~/.claude-paste-file/allowed_dirs` to make it shorter. A symbolic link that goes out of an allowed folder is refused.
 
 ## Update
@@ -85,6 +88,8 @@ cd claude-paste-file && git pull
 plugin/origin/setup.sh <ssh host>        # for each remote host
 claude plugin update paste-file@paste-file   # on a computer that installed it from GitHub
 ```
+
+After an update from version 2.0.0 or earlier, close the SSH connections to the host that are open, then connect again. An old connection holds the return port, and only a connection that starts after the setup keeps the return port open.
 
 ## Uninstall
 
@@ -100,8 +105,9 @@ plugin/allow-read.sh --remove
 | Problem | Solution |
 | :- | :- |
 | `/paste-file` says that it needs macOS or the `paste-origin` host | You are on a remote host that has no setup. Run `plugin/origin/setup.sh <ssh host>` on the origin. |
-| `The SSH host paste-origin does not connect` | The return port opens when an SSH connection starts. Open a new connection to the host. On the origin, `~/.claude-paste-file/bin/origind status` must show that the server and the clipboard agent run. |
-| `Warning: remote port forwarding failed for listen port` | You have a second connection to the same host, and the first connection holds the return port. The warning does no harm. If you close the first connection, open a new one. |
+| `The SSH host paste-origin does not connect` | On the origin, run `~/.claude-paste-file/bin/origind status`. It must show that the server and the clipboard agent run, and that the return port on the host is `open`. If it shows no return port, open a new SSH connection to the host. If the return port is `closed`, the line gives the cause. |
+| `origind status` shows `did not open port` | A different SSH connection holds the return port, for example a connection from before an update, or a second computer with the same setup. Close that connection. The return port opens in less than two minutes. |
+| `origind status` shows `SSH did not connect` | The connection to the host asks a question or fails. Make sure that `ssh -o BatchMode=yes <ssh host> true` operates, for example add your key to `ssh-agent`. |
 | `Not copied ... allowed_dirs` | The folder of the file is not in `~/.claude-paste-file/allowed_dirs` on the origin. Add the folder, or move the file. |
 | Claude asks a question before it reads a pasted file | Run `plugin/allow-read.sh` on the computer that runs Claude Code. |
 | `/paste-file` is not in the list of commands | Run `/plugin` and make sure that the line `1 mod active` shows `paste-file`. In an open session, run `/reload-plugins`. |
@@ -117,7 +123,7 @@ claude plugin validate .
 The files:
 
 - `plugin/hooks/register.js`: the mod.
-- `plugin/origin/origind` and `serve.sh`: the origin server and the program that answers a connection.
+- `plugin/origin/origind` and `serve.sh`: the origin server with the return ports, and the program that answers a connection.
 - `plugin/origin/setup.sh`, `uninstall.sh` and `ssh-block.sh`: the SSH setup.
 - `plugin/allow-read.sh`: the `Read` rule.
 

@@ -15,7 +15,10 @@
 #      key can read files and the clipboard. It gives no shell.
 #   5. Writes the host "paste-origin" in ~/.ssh/config on the remote host.
 #   6. Writes a block for the remote host in ~/.ssh/config on this computer.
-#      Each connection then starts the origin server and opens the way back.
+#      Each connection then starts the origin server and makes sure that the
+#      return port is open. One SSH connection of its own holds the return
+#      port (see origind), so the script needs an SSH connection that asks
+#      no question: a key without a passphrase, or a key in ssh-agent.
 #   7. Installs the mod on the remote host for your user, and adds the
 #      permission rule for the paste folder (see allow-read.sh).
 #   8. Tests the connection from the remote host back to this computer.
@@ -47,6 +50,11 @@ remote_marker='# claude-paste-file: the connection back to the computer that has
 
 echo "1. Connection to $host"
 remote_uid=$(ssh "$host" 'id -u') || { echo "No SSH connection to $host." >&2; exit 1; }
+ssh -o BatchMode=yes "$host" true 2>/dev/null || {
+  echo "The connection to $host asks a question (a password or a passphrase)." >&2
+  echo "The return port needs a connection that asks no question. Add your key to ssh-agent, then run this script again." >&2
+  exit 1
+}
 case $remote_uid in
   '' | *[!0-9]*) echo "$host gave an unexpected answer: $remote_uid" >&2; exit 1 ;;
 esac
@@ -60,8 +68,13 @@ remote_port=${CLAUDE_PASTE_FILE_REMOTE_PORT:-$old_port}
 
 echo "2. Origin server on this computer (127.0.0.1:$local_port)"
 mkdir -p "$dir/bin" && chmod 700 "$dir"
-cp "$here/origind" "$here/serve.sh" "$dir/bin/"
-chmod +x "$dir/bin/origind" "$dir/bin/serve.sh"
+# A program that runs keeps its old file, because each file is replaced, not
+# changed.
+for program in origind serve.sh; do
+  cp "$here/$program" "$dir/bin/$program.new"
+  chmod +x "$dir/bin/$program.new"
+  mv -f "$dir/bin/$program.new" "$dir/bin/$program"
+done
 "$dir/bin/origind" restart "$local_port"
 sleep 1
 "$dir/bin/origind" status >/dev/null || { echo "The origin server does not run. See $dir/sshd.log" >&2; exit 1; }
@@ -94,11 +107,13 @@ EOF
 
 echo "6. Block for $pattern in ~/.ssh/config on this computer"
 mkdir -p "$HOME/.ssh" && chmod 700 "$HOME/.ssh"
+# With a new block, the SSH connections that are open now are not known to
+# origind, and a connection from an earlier version can hold the return port.
+if grep -qsF "origind\" connect \"$host\" " "$HOME/.ssh/config"; then new_block=no; else new_block=yes; fi
 "$here/ssh-block.sh" "$HOME/.ssh/config" "# claude-paste-file: $pattern" <<EOF
 Host $pattern
-  RemoteForward 127.0.0.1:$remote_port 127.0.0.1:$local_port
   PermitLocalCommand yes
-  LocalCommand "$dir/bin/origind" start $local_port
+  LocalCommand "$dir/bin/origind" connect "$host" $remote_port $local_port
 EOF
 
 echo "7. Mod and permission rule on $host"
@@ -112,13 +127,18 @@ ssh "$host" 'bash ~/claude-paste-file/plugin/allow-read.sh' \
   || echo "The permission rule was not added on $host. Run there: ~/claude-paste-file/plugin/allow-read.sh" >&2
 
 echo "8. Test"
-answer=$(ssh "$host" 'ssh -o BatchMode=yes -o ConnectTimeout=5 paste-origin ping' 2>/dev/null) || true
+# This connection runs "origind connect", and the return port opens a moment
+# later.
+answer=$(ssh "$host" 'for n in 1 2 3 4 5 6 7 8 9 10; do ssh -o BatchMode=yes -o ConnectTimeout=5 paste-origin ping 2>/dev/null && exit 0; sleep 2; done; exit 1' 2>/dev/null) || true
 if [ "$answer" = "claude-paste-file 1" ]; then
   echo "The connection back to this computer operates."
+  if [ "$new_block" = yes ]; then
+    echo "Close the SSH connections to $host that are open now, then connect again. Only a connection that starts after this setup keeps the return port open."
+  fi
   echo "The mod loads in each new Claude Code session on $host. In an open session, run /reload-plugins."
 else
   echo "The connection back to this computer does not operate." >&2
-  echo "Close all open connections to $host, because an old connection can hold a return port, then run this script again." >&2
-  echo "If the problem stays, run: $dir/bin/origind status" >&2
+  "$dir/bin/origind" status >&2 || true
+  echo "If a different SSH connection holds the return port, close all open connections to $host, then run this script again." >&2
   exit 1
 fi

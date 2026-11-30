@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.1.0 - 2026-11-30
+
+- One SSH connection of its own now holds the return port of a remote host. Before, the first of your SSH connections to the host held the port. When that connection closed, or when a different connection had the port first, `/paste-file` did not connect, although you had an open connection.
+- `origind` opens the return port again if its connection stops, and closes the port after the last of your SSH connections to the host closes.
+- `origind status` shows each return port, and the cause if a port is closed.
+- New requirement for a remote host: an SSH connection that asks no question (a key without a passphrase, or a key in `ssh-agent`).
+- To update, run `plugin/origin/setup.sh <ssh host>` again for each remote host. Then close the SSH connections to the host that are open, and connect again.
+
 ## 2.0.0 - 2026-11-18
 
 - Removed: the mod no longer changes a dragged file or a pasted path. Use `/paste-file`, which takes the files or the image that are on the clipboard.

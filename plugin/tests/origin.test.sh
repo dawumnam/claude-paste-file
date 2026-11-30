@@ -1,12 +1,18 @@
 #!/bin/bash
 # Tests for the shell programs of the origin. They do not use SSH or the
-# clipboard. Run: bash plugin/tests/origin.test.sh
+# clipboard: stand-ins replace ssh and sshd. Run: bash plugin/tests/origin.test.sh
 set -u
 
 plugin=$(cd "$(dirname "$0")/.." && pwd)
 work=$(mktemp -d "${TMPDIR:-/tmp}/cpf-test.XXXXXX")
 work=$(cd "$work" && pwd -P)
-trap 'rm -rf "$work"' EXIT
+# shellcheck disable=SC2317  # The trap calls this function.
+cleanup() {
+  CLAUDE_PASTE_FILE_HOME=$work/origin "$plugin/origin/origind" stop >/dev/null 2>&1
+  [ -n "${client:-}" ] && kill "$client" 2>/dev/null
+  rm -rf "$work"
+}
+trap cleanup EXIT
 failures=0
 
 check() {
@@ -114,6 +120,140 @@ Host one
 ln -s "$config" "$work/link"
 printf 'Host two\n  Port 2\n' | "$plugin/origin/ssh-block.sh" "$work/link" "# marker: two"
 check "a symbolic link stays a link" "$([ -L "$work/link" ] && grep -c '^Host two$' "$config")" "1"
+
+# ----- origind: the return port -----
+# The stand-in for ssh. The control socket is a file: the connection that
+# holds the return port "runs" while the file exists.
+mkdir -p "$work/stub"
+cat > "$work/stub/ssh" <<'STUB'
+#!/bin/bash
+sock="" op="" master=no prev=""
+for arg in "$@"; do
+  case $prev in
+    -S) sock=$arg ;;
+    -O) op=$arg ;;
+  esac
+  [ "$arg" = -M ] && master=yes
+  prev=$arg
+done
+echo "$*" >> "$STUB_STATE/log"
+case $op in
+  check) [ -n "$sock" ] && [ -f "$sock" ] ;;
+  exit) rm -f "$sock" ;;
+  forward)
+    if [ -f "$STUB_STATE/port-in-use" ]; then echo "remote port forwarding failed" >&2; exit 255; fi
+    ;;
+  *)
+    if [ -f "$STUB_STATE/no-connection" ]; then echo "Permission denied (publickey)." >&2; exit 255; fi
+    [ $master = no ] || : > "$sock"
+    ;;
+esac
+STUB
+# The stand-in for sshd: a process that only waits.
+cat > "$work/stub/sshd" <<'STUB'
+#!/bin/bash
+if [ "${1:-}" = wait ]; then
+  while :; do sleep 1; done
+fi
+"$0" wait >/dev/null 2>&1 &
+echo $! > "$(awk '$1 == "PidFile" { print $2 }' "$2")"
+STUB
+chmod +x "$work/stub/ssh" "$work/stub/sshd"
+
+origind=$plugin/origin/origind
+tunnel=$work/origin/tunnels/user@host.test
+export CLAUDE_PASTE_FILE_HOME=$work/origin CLAUDE_PASTE_FILE_POLL=1 STUB_STATE=$work/stub
+PATH=$work/stub:$PATH
+
+# Starts a process that runs "origind connect" as an SSH connection does,
+# then continues to run. 'client' gets its process id.
+connect() {
+  bash -c '"$0" connect user@host.test "$1" 47002; exec sleep 300' "$origind" "$1" >/dev/null 2>&1 &
+  client=$!
+}
+port_status() {
+  "$origind" status | grep '^return port'
+}
+# Counts the lines of the log of the stand-in for ssh that have the text '$1'.
+logged() {
+  grep -c -- "$1" "$STUB_STATE/log"
+}
+# Waits until the command '$2' prints '$3', for 20 seconds at most.
+check_soon() {
+  local n
+  for ((n = 0; n < 100; n++)); do
+    [ "$($2)" = "$3" ] && break
+    sleep 0.2
+  done
+  check "$1" "$($2)" "$3"
+}
+forwards() {
+  logged "-O forward -R 127.0.0.1:47001:127.0.0.1:47002 x"
+}
+# Counts the SSH connections that use the return port.
+users() {
+  find "$tunnel/clients" -type f | wc -l | tr -d ' '
+}
+# Stops the process '$1' that 'connect' started.
+disconnect() {
+  kill "$1"
+  wait "$1" 2>/dev/null
+}
+
+"$origind" restart 47002
+check "restart without a return port" "$?" "0"
+"$origind" connect >/dev/null 2>&1
+check "origind connect without a host" "$?" "2"
+"$origind" connect user@host.test port >/dev/null 2>&1
+check "origind connect with a bad port" "$?" "2"
+
+connect 47001
+check_soon "connect opens the return port" port_status "return port 47001 on user@host.test: open"
+check "the remote host gets the request for the port" "$(forwards)" "1"
+check "the connection ignores the forwards and the LocalCommand of the SSH config" \
+  "$(logged "^-f -N -T -M .*BatchMode=yes.*ClearAllForwardings=yes.*PermitLocalCommand=no.* user@host.test$")" "1"
+
+first=$client
+watcher=$(cat "$tunnel/watch.pid")
+connect 47001
+check_soon "a second connection is a second user of the port" users "2"
+check "a second connection starts no second watcher" "$(cat "$tunnel/watch.pid")" "$watcher"
+disconnect "$first"
+
+rm "$tunnel/sock"
+check_soon "the port opens again after the connection that holds it stops" forwards "2"
+
+: > "$STUB_STATE/port-in-use"
+rm "$tunnel/sock"
+check_soon "a port that is in use" port_status "return port 47001 on user@host.test: closed: user@host.test did not open port 47001. A different SSH connection can hold the port."
+rm "$STUB_STATE/port-in-use"
+check_soon "the port opens when it is free again" port_status "return port 47001 on user@host.test: open"
+
+: > "$STUB_STATE/no-connection"
+rm "$tunnel/sock"
+check_soon "no connection to the host" port_status "return port 47001 on user@host.test: closed: SSH did not connect to user@host.test. Permission denied (publickey)."
+rm "$STUB_STATE/no-connection"
+check_soon "the port opens when the host connects again" port_status "return port 47001 on user@host.test: open"
+
+"$origind" restart 47002
+check "restart with a return port" "$?" "0"
+check_soon "restart keeps a port that is in use" port_status "return port 47001 on user@host.test: open"
+
+disconnect "$client"
+check_soon "the port closes after the last connection stops" port_status ""
+check "the connection that held the port stopped" "$([ -e "$tunnel/sock" ] || echo gone)" "gone"
+
+connect 47003
+check_soon "a different return port replaces the first one" port_status "return port 47003 on user@host.test: open"
+"$origind" disconnect user@host.test
+check "disconnect closes the port" "$(port_status)" ""
+check "disconnect removes the folder of the port" "$([ -e "$tunnel" ] || echo gone)" "gone"
+disconnect "$client"
+
+"$origind" stop
+check "stop without a return port" "$?" "0"
+check "stop" "$("$origind" status)" "server: does not run
+clipboard agent: does not run"
 
 # ----- usage -----
 "$plugin/origin/setup.sh" >/dev/null 2>&1
